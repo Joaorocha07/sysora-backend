@@ -301,11 +301,12 @@ export async function pickAnotherAccount(companyId: string, excludeId: string | 
 export async function switchAccess(access: Access, from: Service | null, to: Service, now = new Date()) {
   const note = `Trocada em ${brFull(toIsoDate(now))} (não gerava imagem)${from?.accessEmail ? `; conta anterior: ${from.accessEmail}` : ''}.`;
   if (access.subscription) {
-    // Também os períodos já pagos à frente (renovou antes de vencer).
+    // Também os períodos já pagos à frente (renovou antes de vencer) — só os
+    // DESSA conta: o cliente pode ter várias contas compradas.
     const current = await prisma.clientSubscription.findUniqueOrThrow({ where: { id: access.id } });
     await prisma.$transaction([
       prisma.clientSubscription.updateMany({
-        where: { companyId: current.companyId, clientId: current.clientId, canceledAt: null, dueDate: { gte: toIsoDate(now) } },
+        where: { companyId: current.companyId, clientId: current.clientId, lineId: current.lineId, canceledAt: null, dueDate: { gte: toIsoDate(now) } },
         data: { serviceId: to.id, name: to.name },
       }),
       prisma.clientSubscription.update({ where: { id: access.id }, data: { notes: [current.notes, `Conta ${to.accessEmail}. ${note}`].filter(Boolean).join(' ') } }),

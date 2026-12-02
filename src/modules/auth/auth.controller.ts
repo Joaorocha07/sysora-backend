@@ -58,7 +58,13 @@ export const registerCompany = asyncHandler(async (req: Request, res: Response) 
 });
 
 export const registerEmployee = asyncHandler(async (req: Request, res: Response) => {
-  const { companyName, subscriptionActive } = await authService.registerEmployee(req.body);
+  const { companyName, subscriptionActive, joined } = await authService.registerEmployee(req.body);
+  if (joined) {
+    const message = subscriptionActive
+      ? `Pronto! Você já faz parte de ${companyName}. Entre com seu e-mail e senha.`
+      : `Pronto! Você faz parte de ${companyName}, mas o plano da empresa está vencido: vai conseguir entrar depois que o administrador renovar.`;
+    return res.status(201).json({ message, joined });
+  }
   const message = subscriptionActive
     ? `Pedido enviado para ${companyName}. Você poderá entrar assim que o administrador aprovar.`
     : `Pedido enviado para ${companyName}. O plano da empresa está vencido: você poderá entrar depois que o administrador renovar a assinatura e aprovar o seu acesso.`;

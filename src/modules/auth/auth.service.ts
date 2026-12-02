@@ -1,4 +1,5 @@
 import { MembershipStatus, Plan, Role, SubscriptionStatus } from '@prisma/client';
+import { acceptInvite, findOpenInvite } from '../users/users.service';
 import { TERMS_VERSION } from '../../lib/legal';
 import { isAccountActive, subscriptionSummary, trialEnd } from '../../lib/plans';
 import { normalizeInviteCode, uniqueInviteCode } from '../../lib/inviteCode';
@@ -356,18 +357,30 @@ export async function registerCompany(input: Credentials & { companyName: string
 }
 
 // Nome da empresa de um código de convite (para o funcionário conferir antes de enviar).
+// personal: código de convite pessoal (entra direto, com o perfil já definido).
 export async function lookupInvite(code: string) {
-  const company = await prisma.company.findUnique({ where: { inviteCode: normalizeInviteCode(code) }, include: { account: true } });
-  if (!company || !company.active) throw HttpError.notFound('Código não encontrado. Confira com o administrador da empresa.');
-  return { name: company.name, subscriptionActive: isAccountActive(company.account) };
+  const normalized = normalizeInviteCode(code);
+  const company = await prisma.company.findUnique({ where: { inviteCode: normalized }, include: { account: true } });
+  if (company?.active) return { name: company.name, subscriptionActive: isAccountActive(company.account), personal: null };
+  const invite = await findOpenInvite(normalized);
+  if (!invite) throw HttpError.notFound('Código não encontrado ou vencido. Confira com o administrador da empresa.');
+  return {
+    name: invite.company.name,
+    subscriptionActive: isAccountActive(invite.company.account),
+    personal: { profile: invite.partnerSince ? 'Sócio' : invite.role === Role.ADMIN ? 'Administrador' : 'Funcionário', label: invite.label },
+  };
 }
 
 // Funcionário pede acesso com o código da empresa; entra só depois que o admin aprovar.
 export async function registerEmployee(input: Credentials & { inviteCode: string; name: string; phone?: string | null }) {
   // Com o plano vencido o cadastro continua aceito; o acesso só libera depois
   // da aprovação e da renovação (ver resolveAccess).
-  const company = await prisma.company.findUnique({ where: { inviteCode: normalizeInviteCode(input.inviteCode) }, include: { account: true } });
-  if (!company || !company.active) throw HttpError.notFound('Código não encontrado. Confira com o administrador da empresa.');
+  const code = normalizeInviteCode(input.inviteCode);
+  const byCode = await prisma.company.findUnique({ where: { inviteCode: code }, include: { account: true } });
+  // Código pessoal: entra direto com o perfil do convite (sem aprovação).
+  const invite = byCode?.active ? null : await findOpenInvite(code);
+  const company = byCode?.active ? byCode : invite?.company;
+  if (!company || !company.active) throw HttpError.notFound('Código não encontrado ou vencido. Confira com o administrador da empresa.');
 
   const { email, password, google } = resolveCredentials(input);
   let user = await prisma.user.findUnique({ where: { email } });
@@ -381,6 +394,10 @@ export async function registerEmployee(input: Credentials & { inviteCode: string
     }
     // Aceitou os termos na tela de pedido de acesso (LGPD).
     await prisma.user.update({ where: { id: user.id }, data: termsAccepted() });
+    if (invite) {
+      await acceptInvite(invite.id, user.id);
+      return { companyName: company.name, subscriptionActive: isAccountActive(company.account), joined: true };
+    }
     const existing = await prisma.companyMembership.findUnique({ where: { userId_companyId: { userId: user.id, companyId: company.id } } });
     if (existing?.status === MembershipStatus.PENDING) throw HttpError.conflict('Você já pediu acesso a esta empresa. Aguarde a aprovação do administrador.');
     if (existing?.status === MembershipStatus.REJECTED) {
@@ -404,8 +421,12 @@ export async function registerEmployee(input: Credentials & { inviteCode: string
     });
   }
 
+  if (invite) {
+    await acceptInvite(invite.id, user.id);
+    return { companyName: company.name, subscriptionActive: isAccountActive(company.account), joined: true };
+  }
   await prisma.companyMembership.create({
     data: { userId: user.id, companyId: company.id, role: Role.EMPLOYEE, status: MembershipStatus.PENDING },
   });
-  return { companyName: company.name, subscriptionActive: isAccountActive(company.account) };
+  return { companyName: company.name, subscriptionActive: isAccountActive(company.account), joined: false };
 }

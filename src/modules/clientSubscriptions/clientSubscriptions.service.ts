@@ -1,32 +1,102 @@
+import { randomUUID } from 'crypto';
 import { Prisma, Service, Source } from '@prisma/client';
 import { HttpError } from '../../lib/httpError';
 import { prisma } from '../../lib/prisma';
 import { pad, toIsoDate } from '../../lib/time';
 
 // Assinaturas dos clientes: a empresa vende um produto por mês e registra a
-// data da compra e o vencimento. Cada linha é um período pago; renovar cria
-// um período novo que começa no vencimento anterior (se ainda não venceu) ou
-// hoje. O bot registra sozinho a venda das contas de acesso
-// (emailCodes.service.ts). Recurso liberado por empresa pelo admin master
-// (clientSubscriptionsEnabled).
+// data da compra e o vencimento. Cada registro é um período pago de uma CONTA
+// (linha, lineId): a compra e as renovações da mesma conta têm o mesmo
+// lineId. Numa venda de várias contas de uma vez (ex.: Gold, Diamond e
+// Silver), cada conta é uma linha. Renovar cria um período novo que começa no
+// vencimento anterior (se ainda não venceu) ou hoje. O bot registra sozinho a
+// venda das contas de acesso (emailCodes.service.ts). Recurso liberado por
+// empresa pelo admin master (clientSubscriptionsEnabled).
 
+// Uma conta da venda. Sem serviceId = venda avulsa, só pelo nome.
+export type SaleItem = { serviceId?: string | null; name?: string; priceCents?: number };
 export type SubscriptionInput = {
   clientId: string;
   serviceId?: string | null;
   name?: string;
   priceCents?: number;
+  // Venda de várias contas de uma vez (mesmas datas). Sem items, vale
+  // serviceId/name/priceCents (uma conta só).
+  items?: SaleItem[];
   startDate: string;
   dueDate?: string;
   months?: number;
   notes?: string | null;
 };
-export type RenewInput = { startDate?: string; months?: number; priceCents?: number; notes?: string | null };
+// serviceId: renovar em outra conta (ex.: a antiga caiu).
+export type RenewInput = { startDate?: string; months?: number; priceCents?: number; serviceId?: string; notes?: string | null };
+export type RenewBatchInput = {
+  items: { id: string; serviceId?: string; priceCents?: number }[];
+  startDate?: string; months?: number; notes?: string | null;
+};
 export type UpdateInput = Partial<Pick<SubscriptionInput, 'serviceId' | 'name' | 'priceCents' | 'startDate' | 'dueDate' | 'notes'>>;
+
+type Db = Prisma.TransactionClient | typeof prisma;
 
 const include = {
   client: { select: { id: true, name: true, phone: true } },
-  service: { select: { id: true, name: true, accessEmail: true } },
+  service: { select: { id: true, name: true, accessEmail: true, productGroupId: true, group: { select: { id: true, name: true } } } },
 } as const;
+
+// Produto de um período: o grupo do produto (contas diferentes do mesmo
+// produto, ex.: ChatGPT Gold e ChatGPT Diamond), senão o produto, senão o
+// nome (venda avulsa).
+type Keyed = { serviceId: string | null; name: string; service: { productGroupId: string | null } | null };
+export function productKey(row: Keyed): string {
+  const group = row.service?.productGroupId;
+  if (group) return `group:${group}`;
+  return row.serviceId ?? `name:${row.name.trim().toLowerCase()}`;
+}
+
+// Conta (linha) de um período. Registros antigos, sem lineId: uma linha só
+// por cliente + produto/grupo (como era antes das vendas de várias contas).
+type Lined = Keyed & { lineId: string | null };
+export function lineKey(row: Lined): string {
+  return row.lineId ?? `legacy:${productKey(row)}`;
+}
+
+// Período atual de cada conta (o não cancelado com o maior vencimento; sem
+// nenhum, o último cancelado) e quantos períodos ela tem. `rows` vem do
+// mais novo ao mais antigo.
+function currentByLine<T extends Lined & { clientId: string; canceledAt: Date | null }>(rows: T[]) {
+  const sorted = [...rows].sort((a, b) => Number(Boolean(a.canceledAt)) - Number(Boolean(b.canceledAt)));
+  const byLine = new Map<string, T & { periods: number }>();
+  for (const row of sorted) {
+    const key = `${row.clientId}::${lineKey(row)}`;
+    const current = byLine.get(key);
+    if (current) current.periods += 1;
+    else byLine.set(key, { ...row, periods: 1 });
+  }
+  return [...byLine.values()];
+}
+
+async function clientLines(db: Db, companyId: string, clientId: string) {
+  const rows = await db.clientSubscription.findMany({
+    where: { companyId, clientId },
+    orderBy: [{ dueDate: 'desc' }, { createdAt: 'desc' }],
+    include: { service: { select: { productGroupId: true } } },
+  });
+  return currentByLine(rows);
+}
+
+// Conta que o cliente já tinha nesse produto/grupo e que terminou até a data
+// da compra (ou foi cancelada): a compra nova continua ela — é renovação,
+// mesmo que em outra conta do grupo. Sem nenhuma livre, é uma conta nova.
+// `used`: contas já continuadas nesta mesma venda (uma por conta vendida).
+function continueLine(lines: Awaited<ReturnType<typeof clientLines>>, key: string, startDate: string, used: Set<string>): string | null | undefined {
+  const candidates = lines
+    .filter((l) => productKey(l) === key && !used.has(lineKey(l)) && (l.canceledAt || l.dueDate <= startDate))
+    .sort((a, b) => b.dueDate.localeCompare(a.dueDate));
+  const line = candidates[0];
+  if (!line) return undefined;
+  used.add(lineKey(line));
+  return line.lineId;
+}
 
 export async function isEnabled(companyId: string): Promise<boolean> {
   const settings = await prisma.companySettings.findUnique({ where: { companyId }, select: { clientSubscriptionsEnabled: true } });
@@ -57,29 +127,26 @@ function checkDates(startDate: string, dueDate: string) {
   if (dueDate <= startDate) throw HttpError.badRequest('O vencimento precisa ser depois da data da compra.');
 }
 
-// Assinatura atual de cada cliente POR PRODUTO (o período não cancelado com o
-// maior vencimento; sem nenhum, o último cancelado) e quantos períodos esse
-// produto tem. Cada produto do cliente vira uma linha — renovações do mesmo
-// produto se juntam numa só, contando os períodos.
+// Período atual de cada conta de cada cliente, com quantos períodos ela tem.
+// A tela junta as contas do mesmo cliente + produto com as mesmas datas numa
+// venda só.
 export async function listCurrent(companyId: string) {
   const rows = await prisma.clientSubscription.findMany({
     where: { companyId },
     orderBy: [{ dueDate: 'desc' }, { createdAt: 'desc' }],
     include,
   });
-  rows.sort((a, b) => Number(Boolean(a.canceledAt)) - Number(Boolean(b.canceledAt)));
-  // Chave por cliente + produto: serviceId quando houver, senão o nome
-  // normalizado (produto avulso, sem serviço vinculado).
-  const keyOf = (row: (typeof rows)[number]) =>
-    `${row.clientId}::${row.serviceId ?? `name:${row.name.trim().toLowerCase()}`}`;
-  const byProduct = new Map<string, (typeof rows)[number] & { periods: number }>();
-  for (const row of rows) {
-    const key = keyOf(row);
-    const current = byProduct.get(key);
-    if (current) current.periods += 1;
-    else byProduct.set(key, { ...row, periods: 1 });
-  }
-  return [...byProduct.values()];
+  return currentByLine(rows);
+}
+
+// Pagamentos (compras e renovações) com data da compra a partir de `from`,
+// de todos os clientes. Usado no painel: vendas do mês e dos últimos dias.
+export async function listPeriodsSince(companyId: string, from: string) {
+  return prisma.clientSubscription.findMany({
+    where: { companyId, startDate: { gte: from } },
+    orderBy: [{ startDate: 'desc' }, { createdAt: 'desc' }],
+    include,
+  });
 }
 
 // Todos os períodos de um cliente (inclusive os cancelados), do mais novo ao mais antigo.
@@ -88,51 +155,134 @@ export async function listForClient(companyId: string, clientId: string) {
   return prisma.clientSubscription.findMany({ where: { companyId, clientId }, orderBy: [{ dueDate: 'desc' }, { createdAt: 'desc' }], include });
 }
 
+// Grava vários registros de uma vez: tudo numa transação em lote (um envio
+// só ao banco — o banco é remoto e cada ida e volta custa caro; uma
+// transação interativa com uma consulta por conta estourava os 5 s do
+// Prisma). Depois lê os criados, na ordem pedida, com os dados da tela.
+async function writeAndRead(ops: Prisma.PrismaPromise<unknown>[], ids: string[]) {
+  await prisma.$transaction(ops);
+  const rows = await prisma.clientSubscription.findMany({ where: { id: { in: ids } }, include });
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return ids.map((id) => byId.get(id)!);
+}
+
+// Venda de uma ou várias contas, todas com a mesma data da compra e o mesmo
+// vencimento. Cada conta continua uma conta antiga do cliente no mesmo
+// produto/grupo que já terminou (renovação) ou vira uma conta nova.
 export async function create(companyId: string, input: SubscriptionInput, source: Source = Source.STAFF) {
-  await requireClient(companyId, input.clientId);
-  const product = input.serviceId ? await prisma.service.findFirst({ where: { id: input.serviceId, companyId } }) : null;
-  if (input.serviceId && !product) throw HttpError.notFound('Produto não encontrado.');
-  const name = input.name?.trim() || product?.name;
-  if (!name) throw HttpError.badRequest('Escolha o produto ou informe o nome da assinatura.');
+  const items: SaleItem[] = input.items?.length ? input.items : [{ serviceId: input.serviceId, name: input.name, priceCents: input.priceCents }];
   const dueDate = input.dueDate ?? addMonths(input.startDate, input.months ?? 1);
   checkDates(input.startDate, dueDate);
-  return prisma.clientSubscription.create({
-    data: {
+  const notes = input.notes?.trim() || null;
+
+  // Leituras de uma vez só (em paralelo), fora da transação.
+  const serviceIds = [...new Set(items.map((i) => i.serviceId).filter((id): id is string => Boolean(id)))];
+  const [, products, lines] = await Promise.all([
+    requireClient(companyId, input.clientId),
+    serviceIds.length ? prisma.service.findMany({ where: { id: { in: serviceIds }, companyId } }) : Promise.resolve([] as Service[]),
+    clientLines(prisma, companyId, input.clientId),
+  ]);
+  const productById = new Map(products.map((p) => [p.id, p]));
+
+  const used = new Set<string>();
+  const data = items.map((item) => {
+    const product = item.serviceId ? productById.get(item.serviceId) : null;
+    if (item.serviceId && !product) throw HttpError.notFound('Produto não encontrado.');
+    const name = item.name?.trim() || product?.name;
+    if (!name) throw HttpError.badRequest('Escolha o produto ou informe o nome da assinatura.');
+    const key = productKey({ serviceId: product?.id ?? null, name, service: product ? { productGroupId: product.productGroupId } : null });
+    const previous = continueLine(lines, key, input.startDate, used);
+    return {
+      id: randomUUID(),
       companyId,
       clientId: input.clientId,
       serviceId: product?.id ?? null,
+      // undefined = conta nova; null = continua um registro antigo (sem lineId).
+      lineId: previous === undefined ? randomUUID() : previous,
       name,
-      priceCents: input.priceCents ?? product?.priceCents ?? 0,
+      priceCents: item.priceCents ?? product?.priceCents ?? 0,
       startDate: input.startDate,
       dueDate,
       source,
-      notes: input.notes?.trim() || null,
-    },
-    include,
+      notes,
+    };
   });
+  return writeAndRead(data.map((d) => prisma.clientSubscription.create({ data: d })), data.map((d) => d.id));
 }
 
-// Novo período pago, com o mesmo produto. Renovou antes de vencer: o período
-// novo começa no vencimento atual (o cliente não perde dias).
-export async function renew(companyId: string, id: string, input: RenewInput, now = new Date()) {
-  const previous = await requireSubscription(companyId, id);
+// Novo período pago de cada conta. Renovou antes de vencer: o período novo
+// começa no vencimento atual (o cliente não perde dias). Com serviceId,
+// renova em outra conta (a linha continua a mesma). Registros antigos (sem
+// lineId) ganham um lineId aqui, junto com os outros períodos da mesma conta:
+// assim ela segue a mesma mesmo se renovar num produto de outro grupo.
+// Tudo ou nada.
+export async function renewBatch(companyId: string, input: RenewBatchInput, now = new Date()) {
+  const ids = input.items.map((i) => i.id);
+  if (new Set(ids).size !== ids.length) throw HttpError.badRequest('Conta repetida na renovação.');
+  const serviceIds = [...new Set(input.items.map((i) => i.serviceId).filter((id): id is string => Boolean(id)))];
+  const [previousRows, products] = await Promise.all([
+    prisma.clientSubscription.findMany({ where: { id: { in: ids }, companyId }, include: { service: { select: { productGroupId: true } } } }),
+    serviceIds.length ? prisma.service.findMany({ where: { id: { in: serviceIds }, companyId } }) : Promise.resolve([] as Service[]),
+  ]);
+  if (previousRows.length !== ids.length) throw HttpError.notFound('Assinatura não encontrada.');
+  if (products.length !== serviceIds.length) throw HttpError.notFound('Produto não encontrado.');
+  const previousById = new Map(previousRows.map((r) => [r.id, r]));
+  const productById = new Map(products.map((p) => [p.id, p]));
+
+  // Contas antigas (sem lineId): lê os registros sem lineId dos clientes
+  // envolvidos para dar a cada conta um lineId só.
+  const legacyClients = [...new Set(previousRows.filter((r) => !r.lineId).map((r) => r.clientId))];
+  const legacyRows = legacyClients.length
+    ? await prisma.clientSubscription.findMany({
+      where: { companyId, clientId: { in: legacyClients }, lineId: null },
+      include: { service: { select: { productGroupId: true } } },
+    })
+    : [];
+  const newLineIds = new Map<string, string>(); // clientId::lineKey -> lineId novo
+  const ops: Prisma.PrismaPromise<unknown>[] = [];
+  const lineIdOf = (row: (typeof previousRows)[number]) => {
+    if (row.lineId) return row.lineId;
+    const key = `${row.clientId}::${lineKey(row)}`;
+    let lineId = newLineIds.get(key);
+    if (!lineId) {
+      lineId = randomUUID();
+      newLineIds.set(key, lineId);
+      const legacyIds = legacyRows.filter((r) => r.clientId === row.clientId && lineKey(r) === lineKey(row)).map((r) => r.id);
+      ops.push(prisma.clientSubscription.updateMany({ where: { id: { in: legacyIds } }, data: { lineId } }));
+    }
+    return lineId;
+  };
+
   const startDate = input.startDate ?? toIsoDate(now);
-  const base = previous.canceledAt || previous.dueDate < startDate ? startDate : previous.dueDate;
-  const dueDate = addMonths(base, input.months ?? 1);
-  return prisma.clientSubscription.create({
-    data: {
+  const data = input.items.map((item) => {
+    const previous = previousById.get(item.id)!;
+    const product = item.serviceId ? productById.get(item.serviceId)! : null;
+    const base = previous.canceledAt || previous.dueDate < startDate ? startDate : previous.dueDate;
+    return {
+      id: randomUUID(),
       companyId,
       clientId: previous.clientId,
-      serviceId: previous.serviceId,
-      name: previous.name,
-      priceCents: input.priceCents ?? previous.priceCents,
+      lineId: lineIdOf(previous),
+      serviceId: product?.id ?? previous.serviceId,
+      name: product?.name ?? previous.name,
+      priceCents: item.priceCents ?? product?.priceCents ?? previous.priceCents,
       startDate,
-      dueDate,
+      dueDate: addMonths(base, input.months ?? 1),
       source: Source.STAFF,
       notes: input.notes?.trim() || null,
-    },
-    include,
+    };
   });
+  for (const d of data) ops.push(prisma.clientSubscription.create({ data: d }));
+  return writeAndRead(ops, data.map((d) => d.id));
+}
+
+// Renovação de uma conta só (mesma regra da renovação em lote).
+export async function renew(companyId: string, id: string, input: RenewInput, now = new Date()) {
+  const [renewed] = await renewBatch(companyId, {
+    items: [{ id, serviceId: input.serviceId, priceCents: input.priceCents }],
+    startDate: input.startDate, months: input.months, notes: input.notes,
+  }, now);
+  return renewed;
 }
 
 export async function update(companyId: string, id: string, input: UpdateInput) {
@@ -160,14 +310,19 @@ export async function update(companyId: string, id: string, input: UpdateInput) 
   return prisma.clientSubscription.update({ where: { id }, data, include });
 }
 
-// Cancela a assinatura do cliente: esse período e os já pagos à frente. O
-// cliente perde o acesso (o bot passa a tratar como vencida).
+// Cancela a conta do cliente: esse período e os já pagos à frente DA MESMA
+// conta (as outras contas do cliente continuam). O cliente perde o acesso
+// dela (o bot passa a tratar como vencida).
 export async function cancel(companyId: string, id: string, now = new Date()) {
-  const subscription = await requireSubscription(companyId, id);
-  await prisma.clientSubscription.updateMany({
+  const subscription = await prisma.clientSubscription.findFirst({ where: { id, companyId }, include: { service: { select: { productGroupId: true } } } });
+  if (!subscription) throw HttpError.notFound('Assinatura não encontrada.');
+  const key = lineKey(subscription);
+  const rows = await prisma.clientSubscription.findMany({
     where: { companyId, clientId: subscription.clientId, canceledAt: null, OR: [{ id }, { dueDate: { gte: toIsoDate(now) } }] },
-    data: { canceledAt: now },
+    include: { service: { select: { productGroupId: true } } },
   });
+  const ids = rows.filter((r) => r.id === id || lineKey(r) === key).map((r) => r.id);
+  await prisma.clientSubscription.updateMany({ where: { id: { in: ids } }, data: { canceledAt: now } });
   return prisma.clientSubscription.findUniqueOrThrow({ where: { id }, include });
 }
 
@@ -191,12 +346,16 @@ export async function currentSubscription(companyId: string, clientId: string, n
 }
 
 // Venda feita pelo bot: um mês a partir de hoje.
+// Continua a conta antiga do cliente no mesmo produto/grupo, se já terminou.
 export async function registerBotSale(companyId: string, clientId: string, product: Service, notes: string, now = new Date()) {
   const startDate = toIsoDate(now);
+  const lines = await clientLines(prisma, companyId, clientId);
+  const previous = continueLine(lines, productKey({ serviceId: product.id, name: product.name, service: { productGroupId: product.productGroupId } }), startDate, new Set());
   return prisma.clientSubscription.create({
     data: {
       companyId,
       clientId,
+      lineId: previous === undefined ? randomUUID() : previous,
       serviceId: product.id,
       name: product.name,
       priceCents: product.priceCents,

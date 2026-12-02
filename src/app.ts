@@ -15,6 +15,7 @@ import { bookingLinksRouter } from './modules/booking/bookingLinks.routes';
 import { authRouter } from './modules/auth/auth.routes';
 import { clientsRouter } from './modules/clients/clients.routes';
 import { clientSubscriptionsRouter } from './modules/clientSubscriptions/clientSubscriptions.routes';
+import { financeRouter } from './modules/finance/finance.routes';
 import { conversationsRouter } from './modules/conversations/conversations.routes';
 import { dashboardRouter } from './modules/dashboard/dashboard.routes';
 import { emailCodesRouter } from './modules/emailCodes/emailCodes.routes';
@@ -70,6 +71,7 @@ app.use('/api/account', accountRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/clients', clientsRouter);
 app.use('/api/client-subscriptions', clientSubscriptionsRouter);
+app.use('/api/finance', financeRouter);
 app.use('/api/services', servicesRouter);
 app.use('/api/appointments', appointmentsRouter);
 // Página pública do link de agendamento (sem login).

@@ -159,6 +159,7 @@ model Company {
   memberships      CompanyMembership[]
   clients          Client[]
   services         Service[]
+  productGroups    ProductGroup[]
   appointments     Appointment[]
   messages         Message[]
   settings         CompanySettings?
@@ -170,11 +171,14 @@ model Company {
   emailInboxes     EmailInbox[]
   soraConversations SoraConversation[]
   clientSubscriptions ClientSubscription[]
+  bills            Bill[]
+  expenses         CompanyExpense[]
   bookingLinks     BookingLink[]
   botFlows         BotFlow[]
   tags             Tag[]
   quickReplies     QuickReply[]
   pipelineStages   PipelineStage[]
+  teamInvites      TeamInvite[]
   clientNotes      ClientNote[]
   scheduledMessages ScheduledMessage[]
   followUpSteps    FollowUpStep[]
@@ -223,6 +227,31 @@ model User {
   @@map("users")
 }
 
+// Convite pessoal para a equipe: o admin (ou o sócio, só para funcionários)
+// configura o perfil e manda o link /cadastro?codigo=CODIGO. A pessoa completa o
+// cadastro e entra direto com esse perfil, sem aprovação. Uso único, vence em 7 dias.
+model TeamInvite {
+  id              String    @id @default(uuid())
+  companyId       String
+  code            String    @unique
+  // Só para lembrar para quem foi (opcional).
+  label           String?
+  role            Role      @default(EMPLOYEE)
+  partnerSince    String?
+  partnerSharePct Int?
+  screens         Json?
+  createdById     String
+  expiresAt       DateTime
+  usedAt          DateTime?
+  usedByUserId    String?
+  createdAt       DateTime  @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("team_invites")
+}
+
 // Vínculo do usuário com uma empresa + papel dentro dela.
 model CompanyMembership {
   id        String           @id @default(uuid())
@@ -234,6 +263,15 @@ model CompanyMembership {
   createdAt DateTime         @default(now())
   // Quando o admin aprovou ou recusou o pedido de acesso (nulo para quem foi adicionado direto).
   decidedAt DateTime?
+  // Sócio no Financeiro (empresas com assinaturas liberadas): data de entrada
+  // (AAAA-MM-DD) e parte do lucro/despesa em %. O sócio vê o financeiro só a
+  // partir dessa data, sem editar. Nulo = não é sócio.
+  partnerSince    String?
+  partnerSharePct Int?
+  // Telas que a pessoa vê (chaves das rotas: "painel", "clientes"...). Nulo =
+  // todas as telas do perfil. O admin principal define para sócios e
+  // funcionários; o sócio define só para os funcionários.
+  screens         Json?
 
   user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -344,15 +382,42 @@ model Service {
   // Produto que é uma conta de acesso (códigos por e-mail): o bot pergunta o
   // e-mail ao cliente, acha a conta mais parecida e entrega o código dela.
   accessEmail     String?
+  // Grupo do produto (ex.: "ChatGPT"): contas diferentes do mesmo produto
+  // (ChatGPT Plano Gold, ChatGPT Plano Diamond). Nas assinaturas, trocar de
+  // conta dentro do grupo conta como renovação, não como uma compra nova.
+  productGroupId  String?
+  // Legado (texto livre, antes do cadastro de grupos). Copiado para
+  // product_groups na migration 20261201010000; não é mais usado.
+  productGroup    String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
   company      Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  group        ProductGroup?     @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
   appointments AppointmentItem[]
   subscriptions ClientSubscription[]
+  // Vencimento mensal do custo da conta (Financeiro > contas a pagar).
+  bill         Bill?
 
   @@index([companyId])
+  @@index([productGroupId])
   @@map("services")
+}
+
+// Grupos de produto cadastrados pela empresa (ex.: "ChatGPT"). Apagar o grupo
+// só solta os produtos dele (ficam sem grupo).
+model ProductGroup {
+  id        String   @id @default(uuid())
+  companyId String
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  services Service[]
+
+  @@unique([companyId, name])
+  @@map("product_groups")
 }
 
 // Horário marcado. date/startTime/endTime ficam no fuso da empresa (TZ do
@@ -896,6 +961,11 @@ model ClientSubscription {
   // Produto vendido (nulo se foi apagado do catálogo). name e priceCents
   // guardam o que valia na venda.
   serviceId  String?
+  // Conta vendida (linha da assinatura): os períodos da mesma conta — a
+  // compra e as renovações dela — têm o mesmo lineId. Numa venda de várias
+  // contas de uma vez, cada conta tem o seu. Nulo nos registros antigos
+  // (contam como uma linha só por cliente + produto/grupo).
+  lineId     String?
   name       String
   priceCents Int       @default(0)
   startDate  String
@@ -914,6 +984,7 @@ model ClientSubscription {
 
   @@index([companyId, dueDate])
   @@index([clientId])
+  @@index([lineId])
   @@map("client_subscriptions")
 }
 
@@ -951,4 +1022,55 @@ model BotFlow {
 
   @@index([companyId])
   @@map("bot_flows")
+}
+
+// Financeiro (empresas com assinaturas liberadas, ex.: Hype): contas a pagar
+// com dia de vencimento. Conta mensal (recurring) vence todo mês no mesmo dia
+// de dueDate, a partir do mês de dueDate; avulsa vence só em dueDate.
+model Bill {
+  id          String    @id @default(uuid())
+  companyId   String
+  name        String
+  amountCents Int       @default(0)
+  // Primeiro vencimento (AAAA-MM-DD). Nas mensais, o dia do mês de vencimento.
+  dueDate     String
+  recurring   Boolean   @default(true)
+  category    String?
+  notes       String?
+  // Conta de acesso do catálogo (custo + vencimento cadastrados no produto).
+  // Apagar o produto apaga a conta; os pagamentos ficam nos gastos.
+  serviceId   String?   @unique
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  service  Service?  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  expenses CompanyExpense[]
+
+  @@index([companyId])
+  @@map("bills")
+}
+
+// Gasto (saída de dinheiro) na data em que foi pago. Marcar uma conta como
+// paga cria o gasto dela no mês (billId + billMonth); desfazer apaga.
+model CompanyExpense {
+  id          String   @id @default(uuid())
+  companyId   String
+  description String
+  amountCents Int
+  date        String
+  category    String?
+  notes       String?
+  billId      String?
+  // Mês da conta paga (AAAA-MM): uma vez só por conta por mês.
+  billMonth   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  bill    Bill?   @relation(fields: [billId], references: [id], onDelete: SetNull)
+
+  @@unique([billId, billMonth])
+  @@index([companyId, date])
+  @@map("company_expenses")
 }

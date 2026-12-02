@@ -58,6 +58,12 @@ conversationsRouter.get('/', asyncHandler(async (req: Request, res: Response) =>
   });
 }));
 
+// Marca todas as conversas da empresa como lidas (zera os contadores).
+conversationsRouter.post('/read-all', asyncHandler(async (req: Request, res: Response) => {
+  const { count } = await prisma.client.updateMany({ where: { companyId: companyOf(req), unreadCount: { gt: 0 } }, data: { unreadCount: 0 } });
+  return res.json({ count });
+}));
+
 // Arquiva (some da caixa principal) ou desarquiva. Volta sozinha quando o cliente escreve.
 conversationsRouter.post('/:clientId/archive', validate(z.object({ archived: z.boolean() })), asyncHandler(async (req: Request, res: Response) => {
   const client = await findClient(companyOf(req), req.params.clientId);

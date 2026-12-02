@@ -13,7 +13,8 @@ export async function uniqueInviteCode(): Promise<string> {
   for (;;) {
     const code = randomCode();
     // eslint-disable-next-line no-await-in-loop
-    if (!(await prisma.company.findUnique({ where: { inviteCode: code } }))) return code;
+    // Código da empresa e convite pessoal usam o mesmo campo no cadastro: não repetem.
+    if (!(await prisma.company.findUnique({ where: { inviteCode: code } })) && !(await prisma.teamInvite.findUnique({ where: { code } }))) return code;
   }
 }
 
