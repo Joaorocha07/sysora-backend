@@ -626,15 +626,18 @@ async function processMessage(ctx: BotContext, message: IncomingWhatsAppMessage)
     session = null;
   }
 
-  if (!settings.botEnabled) return;
-
   // "PARAR": sem lembretes automáticos para esse cliente (evita denúncia do número).
+  // Vale também com o bot desligado quando o aviso de vencimento está ligado
+  // (o aviso oferece essa opção).
+  const optOutOn = settings.botEnabled || (settings.clientSubscriptionsEnabled && settings.subscriptionNoticesEnabled);
+  if (!optOutOn) return;
   if (text && session?.step !== 'HUMAN' && OPT_OUT.test(normalize(text))) {
     if (ctx.clientId) await prisma.client.update({ where: { id: ctx.clientId }, data: { whatsappOptOutAt: new Date() } });
     await clearSession(ctx);
     await say(ctx, 'Pronto, você não vai mais receber lembretes automáticos. Se precisar de algo, é só mandar uma mensagem por aqui.');
     return;
   }
+  if (!settings.botEnabled) return;
   // Com a equipe atendendo, a mensagem fica como não lida para ela ver.
   if (session?.step !== 'HUMAN') message.typing?.().catch(() => {});
 

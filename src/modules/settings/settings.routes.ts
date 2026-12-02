@@ -24,6 +24,7 @@ const updateSettingsSchema = z.object({
   lunchEnd: time('Fim do intervalo').optional(),
 
   botEnabled: z.boolean().optional(),
+  subscriptionNoticesEnabled: z.boolean().optional(),
   autoCreateClient: z.boolean().optional(),
   askName: z.boolean().optional(),
   botAiEnabled: z.boolean().optional(),

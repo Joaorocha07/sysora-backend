@@ -521,6 +521,9 @@ model CompanySettings {
   emailCodesEnabled   Boolean @default(false)
   // Assinaturas dos clientes (venda mensal com vencimento). Só o admin master liga.
   clientSubscriptionsEnabled Boolean @default(false)
+  // Aviso de assinatura vencida pelo WhatsApp, separado do bot: funciona com o
+  // bot desligado (ele não responde ninguém, só manda o aviso de vencimento).
+  subscriptionNoticesEnabled Boolean @default(false)
   autoCreateClient    Boolean @default(true)
   askName             Boolean @default(true)
   greetingMessage     String  @default("Olá, {nome}! Bem-vindo(a) à {empresa}.")

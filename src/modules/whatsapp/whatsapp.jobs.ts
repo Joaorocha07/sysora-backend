@@ -130,7 +130,8 @@ export async function sendExpiredSubscriptionNotices(now = new Date()): Promise<
   try {
     const today = toIsoDate(now);
     const companies = await prisma.companySettings.findMany({
-      where: { clientSubscriptionsEnabled: true, whatsappConnected: true, botEnabled: true, company: { active: true } },
+      // Independe do bot: com ele desligado, só o aviso de vencimento sai.
+      where: { clientSubscriptionsEnabled: true, subscriptionNoticesEnabled: true, whatsappConnected: true, company: { active: true } },
       include: { company: { select: { name: true, account: true } } },
     });
 
